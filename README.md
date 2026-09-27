@@ -5,10 +5,11 @@ A lightweight Rust uMod/Oxide plugin for reliable server-wide day/night scheduli
 ## Features
 
 - Always-day and always-night modes
-- Custom day and night durations
+- Custom day and player-visible night durations, including configurable dusk and dawn boundaries
 - Vanilla time passthrough
 - Clear, Overcast, RainHeavy, RainMild, Storm, Fog, or Vanilla weather modes
-- Low-frequency correction timers
+- Precise one-second cycle-rate corrections
+- Live phase timing and completed-cycle diagnostics
 - Automatic config migration and merge support
 - Safe restoration of vanilla time progression and weather on unload
 - Permission-protected `/envstatus` diagnostics
@@ -65,7 +66,8 @@ These binds are stored on the administrator's own Rust client and do not grant a
 
 | Command | Description |
 |---|---|
-| `/envstatus` | Shows the active strategy, time mode, weather mode, and current server hour |
+| `/envstatus` | Shows the active strategy, modes, current phase, configured durations, measured phase durations, and effective cycle rate |
+| `dnwc.status` | Shows the same diagnostics from the server console or RCON |
 
 ## Permission
 
@@ -93,8 +95,10 @@ The legacy permission name is retained so existing configurations and grants con
   },
   "TimeControl": {
     "Mode (1=DAY, 2=NIGHT, 3=CUSTOM, 4=VANILLA)": 3,
-    "DayLengthMinutes (Custom Only)": 115,
-    "NightLengthMinutes (Custom Only)": 5,
+    "DayLengthMinutes (Custom Only)": 117,
+    "NightLengthMinutes (Custom Only)": 3,
+    "NightStartsAtHour (Custom Only, includes dusk)": 18.5,
+    "DayStartsAtHour (Custom Only, includes dawn)": 8.0,
     "LockedHour (DAY/NIGHT Only, Recommended Day=12.0, Night=0.0)": 12.0
   },
   "WeatherControl": {
@@ -112,8 +116,10 @@ The legacy permission name is retained so existing configurations and grants con
 |---|---|
 | `EnvironmentControl.Enabled` | Enables or disables time-control logic |
 | `TimeControl.Mode` | Selects DAY, NIGHT, CUSTOM, or VANILLA |
-| `TimeControl.DayLengthMinutes` | Desired daylight duration in CUSTOM mode |
-| `TimeControl.NightLengthMinutes` | Desired nighttime duration in CUSTOM mode |
+| `TimeControl.DayLengthMinutes` | Desired duration of the configured daytime window in CUSTOM mode |
+| `TimeControl.NightLengthMinutes` | Desired duration of the entire player-visible night window in CUSTOM mode, including dusk and dawn |
+| `TimeControl.NightStartsAtHour` | Hour at which the accelerated player-visible night window begins |
+| `TimeControl.DayStartsAtHour` | Hour at which the normal daytime window resumes |
 | `TimeControl.LockedHour` | Shared hour used by DAY mode; NIGHT mode always uses midnight |
 | `WeatherControl.Mode` | Selects forced or vanilla weather |
 | `Permissions.UseAdminOverridePermission` | Legacy permission key used by `/envstatus` |

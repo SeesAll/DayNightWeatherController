@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+- Added configurable player-visible night boundaries so the requested night duration includes dusk and dawn rather than only astronomical darkness
+- Changed cycle-rate correction from every 10 seconds to every second for substantially more accurate short nights
+- Added live phase tracking and last-completed day/night duration diagnostics
+- Expanded `/envstatus` and added the `dnwc.status` server-console command
+- Preserved and restored the server's original time progression settings on plugin unload
+- Corrected VANILLA time mode so forced weather can run without altering Rust's time progression
+
 ## 0.6.0
 - Removed `/day`, `/night`, `/time`, `/realtime`, and `/resettime` because the September 2026 Rust update blocks server plugins from invoking the client-only `admintime` command
 - Removed the nonfunctional `LocalVisualOverride` runtime strategy

@@ -5,7 +5,7 @@ using Newtonsoft.Json;
 
 namespace Oxide.Plugins
 {
-    [Info("DayNightWeatherController", "SeesAll", "0.6.0")]
+    [Info("DayNightWeatherController", "SeesAll", "0.7.0")]
     [Description("Controls day/night cycles and weather with smart runtime strategies.")]
     public class DayNightWeatherController : RustPlugin
     {
@@ -14,14 +14,32 @@ namespace Oxide.Plugins
         private Timer worldControlTimer;
         private Timer weatherVerifyTimer;
 
+        private bool originalTimeStateCaptured;
+        private bool originalProgressTime;
+        private bool originalUseTimeCurve;
+        private float originalDayLengthInMinutes;
+
+        private CyclePhase currentPhase = CyclePhase.Unknown;
+        private DateTime phaseStartedUtc;
+        private bool observedFirstPhaseBoundary;
+        private double lastCompletedDaySeconds = -1d;
+        private double lastCompletedNightSeconds = -1d;
+
         private const string DefaultAdminOverridePermission = "daynightweathercontroller.adminoverride";
-        private const float WorldControlIntervalSeconds = 10f;
+        private const float WorldControlIntervalSeconds = 1f;
         private const float WeatherVerifyIntervalSeconds = 180f;
 
         private enum RuntimeStrategy
         {
             TrueWorldControl,
             NoControl
+        }
+
+        private enum CyclePhase
+        {
+            Unknown,
+            Day,
+            Night
         }
 
         private class PluginConfig
@@ -55,6 +73,12 @@ namespace Oxide.Plugins
 
             [JsonProperty(PropertyName = "NightLengthMinutes (Custom Only)")]
             public int NightLengthMinutes = 5;
+
+            [JsonProperty(PropertyName = "NightStartsAtHour (Custom Only, includes dusk)")]
+            public float NightStartsAtHour = 18.5f;
+
+            [JsonProperty(PropertyName = "DayStartsAtHour (Custom Only, includes dawn)")]
+            public float DayStartsAtHour = 8f;
 
             [JsonProperty(PropertyName = "LockedHour (DAY/NIGHT Only, Recommended Day=12.0, Night=0.0)")]
             public float LockedHour = 12f;
@@ -129,6 +153,14 @@ namespace Oxide.Plugins
                     GetInt(time, "NightLengthMinutes (Custom Only)",
                     GetInt(time, "NightLengthMinutes", migrated.TimeControl.NightLengthMinutes));
 
+                migrated.TimeControl.NightStartsAtHour =
+                    GetFloat(time, "NightStartsAtHour (Custom Only, includes dusk)",
+                    GetFloat(time, "NightStartsAtHour", migrated.TimeControl.NightStartsAtHour));
+
+                migrated.TimeControl.DayStartsAtHour =
+                    GetFloat(time, "DayStartsAtHour (Custom Only, includes dawn)",
+                    GetFloat(time, "DayStartsAtHour", migrated.TimeControl.DayStartsAtHour));
+
                 migrated.TimeControl.LockedHour =
                     GetFloat(time, "LockedHour (DAY/NIGHT Only, Recommended Day=12.0, Night=0.0)",
                     GetFloat(time, "LockedHour", migrated.TimeControl.LockedHour));
@@ -166,6 +198,15 @@ namespace Oxide.Plugins
             if (cfg.TimeControl.NightLengthMinutes < 1)
                 cfg.TimeControl.NightLengthMinutes = 1;
 
+            cfg.TimeControl.NightStartsAtHour = NormalizeHour(cfg.TimeControl.NightStartsAtHour);
+            cfg.TimeControl.DayStartsAtHour = NormalizeHour(cfg.TimeControl.DayStartsAtHour);
+
+            if (Math.Abs(cfg.TimeControl.NightStartsAtHour - cfg.TimeControl.DayStartsAtHour) < 0.01f)
+            {
+                cfg.TimeControl.NightStartsAtHour = 18.5f;
+                cfg.TimeControl.DayStartsAtHour = 8f;
+            }
+
             if (cfg.TimeControl.LockedHour < 0f)
                 cfg.TimeControl.LockedHour = 0f;
 
@@ -196,6 +237,18 @@ namespace Oxide.Plugins
 
             PrintWarning($"Unknown weather mode '{input}', defaulting to Clear.");
             return "Clear";
+        }
+
+        private float NormalizeHour(float hour)
+        {
+            hour %= 24f;
+            return hour < 0f ? hour + 24f : hour;
+        }
+
+        private float ForwardHourSpan(float fromHour, float toHour)
+        {
+            float span = NormalizeHour(toHour) - NormalizeHour(fromHour);
+            return span <= 0f ? span + 24f : span;
         }
 
         private Dictionary<string, object> GetMap(Dictionary<string, object> root, string key)
@@ -282,10 +335,12 @@ namespace Oxide.Plugins
 
         private void OnServerInitialized()
         {
+            CaptureOriginalTimeState();
             ResolveRuntimeStrategy();
 
             if (runtimeStrategy == RuntimeStrategy.TrueWorldControl)
             {
+                InitializePhaseTracking();
                 ApplyWorldControlState();
                 StartWorldControlTimer();
             }
@@ -304,7 +359,7 @@ namespace Oxide.Plugins
             worldControlTimer?.Destroy();
             weatherVerifyTimer?.Destroy();
 
-            RestoreVanillaTimeProgression();
+            RestoreOriginalTimeState();
 
             if (IsForcedWeather())
                 ConsoleSystem.Run(ConsoleSystem.Option.Server, "weather.reset");
@@ -320,7 +375,7 @@ namespace Oxide.Plugins
                 return;
             }
 
-            if (config.TimeControl.Mode == 4 && string.Equals(config.WeatherControl.Mode, "Vanilla", StringComparison.OrdinalIgnoreCase))
+            if (config.TimeControl.Mode == 4)
             {
                 runtimeStrategy = RuntimeStrategy.NoControl;
                 return;
@@ -335,6 +390,12 @@ namespace Oxide.Plugins
             Puts($"Strategy: {runtimeStrategy}");
             Puts($"Time Mode: {GetTimeModeName(config.TimeControl.Mode)}");
             Puts($"Weather Mode: {config.WeatherControl.Mode}");
+
+            if (config.TimeControl.Mode == 3)
+            {
+                Puts($"Visible Night Window: {config.TimeControl.NightStartsAtHour:F2} to {config.TimeControl.DayStartsAtHour:F2}");
+                Puts($"Configured Durations: Day {config.TimeControl.DayLengthMinutes}m, Night {config.TimeControl.NightLengthMinutes}m");
+            }
         }
 
         private void StartWorldControlTimer()
@@ -349,6 +410,10 @@ namespace Oxide.Plugins
                 return;
 
             var timeComponent = TOD_Sky.Instance.Components.Time;
+
+            if (config.TimeControl.Mode == 4)
+                return;
+
             timeComponent.UseTimeCurve = false;
 
             switch (config.TimeControl.Mode)
@@ -368,10 +433,6 @@ namespace Oxide.Plugins
                 case 3:
                     ApplyCustomCycleState(timeComponent);
                     break;
-
-                case 4:
-                    timeComponent.ProgressTime = true;
-                    break;
             }
         }
 
@@ -380,30 +441,129 @@ namespace Oxide.Plugins
             timeComponent.ProgressTime = true;
 
             float currentHour = TOD_Sky.Instance.Cycle.Hour;
-            float sunrise = TOD_Sky.Instance.SunriseTime;
-            float sunset = TOD_Sky.Instance.SunsetTime;
-            bool isDay = currentHour > sunrise && currentHour < sunset;
+            CyclePhase phase = IsConfiguredNight(currentHour) ? CyclePhase.Night : CyclePhase.Day;
+            UpdatePhaseTracking(phase);
 
-            if (isDay)
+            float nightSpan = ForwardHourSpan(config.TimeControl.NightStartsAtHour, config.TimeControl.DayStartsAtHour);
+            float daySpan = Math.Max(0.1f, 24f - nightSpan);
+
+            if (phase == CyclePhase.Day)
             {
-                float daylightSpan = Math.Max(0.1f, sunset - sunrise);
-                timeComponent.DayLengthInMinutes = config.TimeControl.DayLengthMinutes * (24f / daylightSpan);
+                timeComponent.DayLengthInMinutes = config.TimeControl.DayLengthMinutes * (24f / daySpan);
             }
             else
             {
-                float nightSpan = Math.Max(0.1f, 24f - (sunset - sunrise));
                 timeComponent.DayLengthInMinutes = config.TimeControl.NightLengthMinutes * (24f / nightSpan);
             }
         }
 
-        private void RestoreVanillaTimeProgression()
+        private bool IsConfiguredNight(float hour)
         {
-            if (!HasValidSky())
+            float start = config.TimeControl.NightStartsAtHour;
+            float end = config.TimeControl.DayStartsAtHour;
+            hour = NormalizeHour(hour);
+
+            return start < end
+                ? hour >= start && hour < end
+                : hour >= start || hour < end;
+        }
+
+        private void InitializePhaseTracking()
+        {
+            if (!HasValidSky() || config.TimeControl.Mode != 3)
+                return;
+
+            currentPhase = IsConfiguredNight(TOD_Sky.Instance.Cycle.Hour) ? CyclePhase.Night : CyclePhase.Day;
+            phaseStartedUtc = DateTime.UtcNow;
+            observedFirstPhaseBoundary = false;
+        }
+
+        private void UpdatePhaseTracking(CyclePhase phase)
+        {
+            if (phase == currentPhase)
+                return;
+
+            DateTime now = DateTime.UtcNow;
+            double elapsedSeconds = phaseStartedUtc == default(DateTime)
+                ? 0d
+                : (now - phaseStartedUtc).TotalSeconds;
+
+            if (observedFirstPhaseBoundary && currentPhase != CyclePhase.Unknown)
+            {
+                if (currentPhase == CyclePhase.Day)
+                    lastCompletedDaySeconds = elapsedSeconds;
+                else if (currentPhase == CyclePhase.Night)
+                    lastCompletedNightSeconds = elapsedSeconds;
+
+                Puts($"Completed {currentPhase} phase in {FormatDuration(elapsedSeconds)}.");
+            }
+            else
+            {
+                observedFirstPhaseBoundary = true;
+            }
+
+            currentPhase = phase;
+            phaseStartedUtc = now;
+            Puts($"Entered {currentPhase} phase at server hour {TOD_Sky.Instance.Cycle.Hour:F2}.");
+        }
+
+        private void CaptureOriginalTimeState()
+        {
+            if (originalTimeStateCaptured || !HasValidSky())
                 return;
 
             var timeComponent = TOD_Sky.Instance.Components.Time;
-            timeComponent.ProgressTime = true;
-            timeComponent.UseTimeCurve = false;
+            originalProgressTime = timeComponent.ProgressTime;
+            originalUseTimeCurve = timeComponent.UseTimeCurve;
+            originalDayLengthInMinutes = timeComponent.DayLengthInMinutes;
+            originalTimeStateCaptured = true;
+        }
+
+        private void RestoreOriginalTimeState()
+        {
+            if (!originalTimeStateCaptured || !HasValidSky())
+                return;
+
+            var timeComponent = TOD_Sky.Instance.Components.Time;
+            timeComponent.ProgressTime = originalProgressTime;
+            timeComponent.UseTimeCurve = originalUseTimeCurve;
+            timeComponent.DayLengthInMinutes = originalDayLengthInMinutes;
+        }
+
+        private string FormatDuration(double totalSeconds)
+        {
+            if (totalSeconds < 0d)
+                return "not measured yet";
+
+            TimeSpan duration = TimeSpan.FromSeconds(totalSeconds);
+            return duration.TotalHours >= 1d
+                ? $"{(int)duration.TotalHours}h {duration.Minutes}m {duration.Seconds}s"
+                : $"{duration.Minutes}m {duration.Seconds}s";
+        }
+
+        private string BuildStatusMessage()
+        {
+            float serverHour = HasValidSky() ? TOD_Sky.Instance.Cycle.Hour : -1f;
+            string phase = currentPhase.ToString();
+            string elapsed = phaseStartedUtc == default(DateTime)
+                ? "not available"
+                : FormatDuration((DateTime.UtcNow - phaseStartedUtc).TotalSeconds);
+
+            string effectiveCycle = HasValidSky()
+                ? TOD_Sky.Instance.Components.Time.DayLengthInMinutes.ToString("F2") + " minutes per 24 game hours"
+                : "not available";
+
+            return
+                $"RuntimeStrategy: {runtimeStrategy}\n" +
+                $"TimeMode: {GetTimeModeName(config.TimeControl.Mode)}\n" +
+                $"WeatherMode: {config.WeatherControl.Mode}\n" +
+                $"ServerHour: {serverHour:F2}\n" +
+                $"CurrentPhase: {phase} (elapsed since observed boundary/load: {elapsed})\n" +
+                $"VisibleNightWindow: {config.TimeControl.NightStartsAtHour:F2} to {config.TimeControl.DayStartsAtHour:F2}\n" +
+                $"ConfiguredDurations: Day {config.TimeControl.DayLengthMinutes}m, Night {config.TimeControl.NightLengthMinutes}m\n" +
+                $"LastCompletedDay: {FormatDuration(lastCompletedDaySeconds)}\n" +
+                $"LastCompletedNight: {FormatDuration(lastCompletedNightSeconds)}\n" +
+                $"EffectiveCycleRate: {effectiveCycle}";
         }
 
         private void StartWeatherVerifyTimer()
@@ -466,12 +626,19 @@ namespace Oxide.Plugins
             if (!RequireAdminOverrideAccess(player))
                 return;
 
-            float serverHour = HasValidSky() ? TOD_Sky.Instance.Cycle.Hour : -1f;
-            SendReply(player,
-                $"RuntimeStrategy: {runtimeStrategy}\n" +
-                $"TimeMode: {GetTimeModeName(config.TimeControl.Mode)}\n" +
-                $"WeatherMode: {config.WeatherControl.Mode}\n" +
-                $"ServerHour: {serverHour:F2}");
+            SendReply(player, BuildStatusMessage());
+        }
+
+        [ConsoleCommand("dnwc.status")]
+        private void CmdConsoleStatus(ConsoleSystem.Arg arg)
+        {
+            if (arg.Connection != null && arg.Connection.authLevel < 2)
+            {
+                arg.ReplyWith("You do not have permission to use this command.");
+                return;
+            }
+
+            arg.ReplyWith(BuildStatusMessage());
         }
     }
 }
