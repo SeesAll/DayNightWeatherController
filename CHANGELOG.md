@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.2
+
+- Preserve existing config files and use vanilla time and weather when settings are invalid.
+- Restore time settings only after the plugin has taken control.
+- Schedule custom day and night boundaries with a monotonic clock and validate boundary hours.
+- Reapply forced weather when the active override changes and restore the previous override when the plugin still controls it at unload.
+- Clarify time, weather, and diagnostics settings.
+- Rechecked `/night`, `/day`, and `/realtime` in-game on the ScavengersHaven TEST SERVER.
+
 ## 0.7.1
 - Restored personal time chat commands for native Rust admins using the client `admintime` command.
 - Verified `/night`, `/day`, and `/realtime` in-game on the ScavengersHaven TEST SERVER.

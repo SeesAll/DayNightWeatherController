@@ -2,11 +2,13 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using Newtonsoft.Json;
+using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("DayNightWeatherController", "SeesAll", "0.7.1")]
+    [Info("DayNightWeatherController", "SeesAll", "0.7.2")]
     [Description("Controls day/night cycles and weather with smart runtime strategies.")]
     public class DayNightWeatherController : RustPlugin
     {
@@ -15,19 +17,30 @@ namespace Oxide.Plugins
         private Timer worldControlTimer;
         private Timer weatherVerifyTimer;
 
-        private bool originalTimeStateCaptured;
+        private TOD_Time controlledTime;
         private bool originalProgressTime;
         private bool originalUseTimeCurve;
         private float originalDayLengthInMinutes;
 
         private CyclePhase currentPhase = CyclePhase.Unknown;
-        private DateTime phaseStartedUtc;
+        private double phaseStartedAt;
+        private double nextPhaseAt;
+        private double lastPhaseObservedAt;
+        private DateTime phaseStartDate;
+        private DateTime lastWrittenDate;
         private bool observedFirstPhaseBoundary;
         private double lastCompletedDaySeconds = -1d;
         private double lastCompletedNightSeconds = -1d;
+        private Climate controlledClimate;
+        private WeatherPreset originalWeatherOverrides;
+        private WeatherPreset originalForcedWeather;
+        private WeatherPreset appliedForcedWeather;
+        private WeatherPreset appliedWeatherOverrides;
+        private bool warnedMissingWeatherPreset;
 
         private const string DefaultAdminOverridePermission = "daynightweathercontroller.adminoverride";
         private const float WorldControlIntervalSeconds = 1f;
+        private const float CustomCycleIntervalSeconds = 0.25f;
         private const float WeatherVerifyIntervalSeconds = 180f;
 
         private enum RuntimeStrategy
@@ -81,7 +94,7 @@ namespace Oxide.Plugins
             [JsonProperty(PropertyName = "DayStartsAtHour (Custom Only, includes dawn)")]
             public float DayStartsAtHour = 8f;
 
-            [JsonProperty(PropertyName = "LockedHour (DAY/NIGHT Only, Recommended Day=12.0, Night=0.0)")]
+            [JsonProperty(PropertyName = "LockedHour (DAY Only, Recommended=12.0)")]
             public float LockedHour = 12f;
         }
 
@@ -100,7 +113,6 @@ namespace Oxide.Plugins
         protected override void LoadDefaultConfig()
         {
             config = CreateDefaultConfig();
-            SaveConfig();
         }
 
         protected override void LoadConfig()
@@ -111,13 +123,13 @@ namespace Oxide.Plugins
             {
                 var raw = Config.ReadObject<Dictionary<string, object>>();
                 config = MigrateConfig(raw);
-                SaveConfig();
             }
             catch (Exception ex)
             {
-                PrintWarning($"Failed to load config, regenerating default config. Reason: {ex.Message}");
+                PrintWarning($"Config could not be used. Time and weather will run in VANILLA mode until the config is corrected and the plugin is reloaded. Reason: {ex.Message}");
                 config = CreateDefaultConfig();
-                SaveConfig();
+                config.TimeControl.Mode = 4;
+                config.WeatherControl.Mode = "Vanilla";
             }
         }
 
@@ -133,7 +145,10 @@ namespace Oxide.Plugins
             var migrated = CreateDefaultConfig();
 
             if (raw == null)
-                return migrated;
+                throw new JsonException("The config must contain a JSON object.");
+
+            migrated.TimeControl.Mode = 4;
+            migrated.WeatherControl.Mode = "Vanilla";
 
             var environment = GetMap(raw, "EnvironmentControl");
             if (environment != null)
@@ -163,8 +178,9 @@ namespace Oxide.Plugins
                     GetFloat(time, "DayStartsAtHour", migrated.TimeControl.DayStartsAtHour));
 
                 migrated.TimeControl.LockedHour =
+                    GetFloat(time, "LockedHour (DAY Only, Recommended=12.0)",
                     GetFloat(time, "LockedHour (DAY/NIGHT Only, Recommended Day=12.0, Night=0.0)",
-                    GetFloat(time, "LockedHour", migrated.TimeControl.LockedHour));
+                    GetFloat(time, "LockedHour", migrated.TimeControl.LockedHour)));
             }
 
             var weather = GetMap(raw, "WeatherControl");
@@ -191,7 +207,7 @@ namespace Oxide.Plugins
         private void NormalizeConfig(PluginConfig cfg)
         {
             if (cfg.TimeControl.Mode < 1 || cfg.TimeControl.Mode > 4)
-                cfg.TimeControl.Mode = 1;
+                throw new JsonException($"Unknown time mode {cfg.TimeControl.Mode}. Expected 1 to 4.");
 
             if (cfg.TimeControl.DayLengthMinutes < 1)
                 cfg.TimeControl.DayLengthMinutes = 1;
@@ -199,13 +215,14 @@ namespace Oxide.Plugins
             if (cfg.TimeControl.NightLengthMinutes < 1)
                 cfg.TimeControl.NightLengthMinutes = 1;
 
-            cfg.TimeControl.NightStartsAtHour = NormalizeHour(cfg.TimeControl.NightStartsAtHour);
-            cfg.TimeControl.DayStartsAtHour = NormalizeHour(cfg.TimeControl.DayStartsAtHour);
-
-            if (Math.Abs(cfg.TimeControl.NightStartsAtHour - cfg.TimeControl.DayStartsAtHour) < 0.01f)
+            if (cfg.TimeControl.Mode == 3)
             {
-                cfg.TimeControl.NightStartsAtHour = 18.5f;
-                cfg.TimeControl.DayStartsAtHour = 8f;
+                var night = cfg.TimeControl.NightStartsAtHour;
+                var day = cfg.TimeControl.DayStartsAtHour;
+                var difference = Math.Abs(night - day);
+                if (!(night >= 0f && night < 24f && day >= 0f && day < 24f) ||
+                    difference < 0.01f || difference > 23.99f)
+                    throw new JsonException("CUSTOM mode needs two distinct phase boundaries in the range 0 to less than 24 hours.");
             }
 
             if (cfg.TimeControl.LockedHour < 0f)
@@ -223,7 +240,7 @@ namespace Oxide.Plugins
         private string NormalizeWeatherMode(string input)
         {
             if (string.IsNullOrWhiteSpace(input))
-                return "Clear";
+                throw new JsonException("Weather mode is empty.");
 
             string mode = input.Trim();
 
@@ -236,26 +253,13 @@ namespace Oxide.Plugins
             if (mode.Equals("fog", StringComparison.OrdinalIgnoreCase)) return "Fog";
             if (mode.Equals("vanilla", StringComparison.OrdinalIgnoreCase)) return "Vanilla";
 
-            PrintWarning($"Unknown weather mode '{input}', defaulting to Clear.");
-            return "Clear";
-        }
-
-        private float NormalizeHour(float hour)
-        {
-            hour %= 24f;
-            return hour < 0f ? hour + 24f : hour;
-        }
-
-        private float ForwardHourSpan(float fromHour, float toHour)
-        {
-            float span = NormalizeHour(toHour) - NormalizeHour(fromHour);
-            return span <= 0f ? span + 24f : span;
+            throw new JsonException($"Unknown weather mode '{input}'.");
         }
 
         private Dictionary<string, object> GetMap(Dictionary<string, object> root, string key)
         {
             object value;
-            if (!root.TryGetValue(key, out value) || value == null)
+            if (!root.TryGetValue(key, out value))
                 return null;
 
             var dict = value as Dictionary<string, object>;
@@ -263,46 +267,56 @@ namespace Oxide.Plugins
                 return dict;
 
             var jObject = value as Newtonsoft.Json.Linq.JObject;
-            return jObject != null ? jObject.ToObject<Dictionary<string, object>>() : null;
+            if (jObject != null)
+                return jObject.ToObject<Dictionary<string, object>>();
+
+            throw new JsonException($"{key} must be a JSON object.");
         }
 
         private bool GetBool(Dictionary<string, object> map, string key, bool fallback)
         {
             object value;
-            if (!map.TryGetValue(key, out value) || value == null)
+            if (!map.TryGetValue(key, out value))
                 return fallback;
 
-            try { return Convert.ToBoolean(value); }
-            catch { return fallback; }
+            if (bool.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out var result))
+                return result;
+            throw new JsonException($"{key} must be true or false.");
         }
 
         private int GetInt(Dictionary<string, object> map, string key, int fallback)
         {
             object value;
-            if (!map.TryGetValue(key, out value) || value == null)
+            if (!map.TryGetValue(key, out value))
                 return fallback;
 
-            try { return Convert.ToInt32(value); }
-            catch { return fallback; }
+            if (int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var result))
+                return result;
+            throw new JsonException($"{key} must be a whole number.");
         }
 
         private float GetFloat(Dictionary<string, object> map, string key, float fallback)
         {
             object value;
-            if (!map.TryGetValue(key, out value) || value == null)
+            if (!map.TryGetValue(key, out value))
                 return fallback;
 
-            try { return Convert.ToSingle(value); }
-            catch { return fallback; }
+            if (float.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var result) && !float.IsNaN(result) && !float.IsInfinity(result))
+                return result;
+            throw new JsonException($"{key} must be a finite number.");
         }
 
         private string GetString(Dictionary<string, object> map, string key, string fallback)
         {
             object value;
-            if (!map.TryGetValue(key, out value) || value == null)
+            if (!map.TryGetValue(key, out value))
                 return fallback;
 
-            return Convert.ToString(value);
+            if (value is string result)
+                return result;
+            throw new JsonException($"{key} must be text.");
         }
 
         private string GetTimeModeName(int mode)
@@ -336,19 +350,17 @@ namespace Oxide.Plugins
 
         private void OnServerInitialized()
         {
-            CaptureOriginalTimeState();
             ResolveRuntimeStrategy();
 
             if (runtimeStrategy == RuntimeStrategy.TrueWorldControl)
             {
-                InitializePhaseTracking();
                 ApplyWorldControlState();
                 StartWorldControlTimer();
             }
 
             if (IsForcedWeather())
             {
-                ApplyConfiguredWeather(true);
+                EnsureConfiguredWeather();
                 StartWeatherVerifyTimer();
             }
 
@@ -362,8 +374,7 @@ namespace Oxide.Plugins
 
             RestoreOriginalTimeState();
 
-            if (IsForcedWeather())
-                ConsoleSystem.Run(ConsoleSystem.Option.Server, "weather.reset");
+            RestoreOriginalWeather();
         }
 
         private void ResolveRuntimeStrategy()
@@ -402,7 +413,8 @@ namespace Oxide.Plugins
         private void StartWorldControlTimer()
         {
             worldControlTimer?.Destroy();
-            worldControlTimer = timer.Every(WorldControlIntervalSeconds, ApplyWorldControlState);
+            float interval = config.TimeControl.Mode == 3 ? CustomCycleIntervalSeconds : WorldControlIntervalSeconds;
+            worldControlTimer = timer.Every(interval, ApplyWorldControlState);
         }
 
         private void ApplyWorldControlState()
@@ -412,21 +424,18 @@ namespace Oxide.Plugins
 
             var timeComponent = TOD_Sky.Instance.Components.Time;
 
-            if (config.TimeControl.Mode == 4)
-                return;
-
+            CaptureOriginalTimeState(timeComponent);
             timeComponent.UseTimeCurve = false;
+            timeComponent.ProgressTime = false;
 
             switch (config.TimeControl.Mode)
             {
                 case 1:
-                    timeComponent.ProgressTime = false;
                     TOD_Sky.Instance.Cycle.Hour = config.TimeControl.LockedHour;
                     ConVar.Env.time = config.TimeControl.LockedHour;
                     break;
 
                 case 2:
-                    timeComponent.ProgressTime = false;
                     TOD_Sky.Instance.Cycle.Hour = 0f;
                     ConVar.Env.time = 0f;
                     break;
@@ -439,96 +448,91 @@ namespace Oxide.Plugins
 
         private void ApplyCustomCycleState(TOD_Time timeComponent)
         {
-            timeComponent.ProgressTime = true;
+            var gameDate = TOD_Sky.Instance.Cycle.DateTime;
+            double now = Time.realtimeSinceStartupAsDouble;
+            if (currentPhase == CyclePhase.Unknown || gameDate != lastWrittenDate)
+                StartCycleFrom(gameDate, now);
 
-            float currentHour = TOD_Sky.Instance.Cycle.Hour;
-            CyclePhase phase = IsConfiguredNight(currentHour) ? CyclePhase.Night : CyclePhase.Day;
-            UpdatePhaseTracking(phase);
-
-            float nightSpan = ForwardHourSpan(config.TimeControl.NightStartsAtHour, config.TimeControl.DayStartsAtHour);
-            float daySpan = Math.Max(0.1f, 24f - nightSpan);
-
-            if (phase == CyclePhase.Day)
+            while (now >= nextPhaseAt)
             {
-                timeComponent.DayLengthInMinutes = config.TimeControl.DayLengthMinutes * (24f / daySpan);
+                var nextPhase = currentPhase == CyclePhase.Day ? CyclePhase.Night : CyclePhase.Day;
+                if (observedFirstPhaseBoundary && now < nextPhaseAt + PhaseDuration(nextPhase))
+                {
+                    double duration = now - lastPhaseObservedAt;
+                    if (currentPhase == CyclePhase.Day)
+                        lastCompletedDaySeconds = duration;
+                    else
+                        lastCompletedNightSeconds = duration;
+
+                    Puts($"Completed {currentPhase} phase in {FormatDuration(duration)}.");
+                }
+
+                observedFirstPhaseBoundary = now < nextPhaseAt + PhaseDuration(nextPhase);
+                lastPhaseObservedAt = now;
+                phaseStartDate = phaseStartDate.AddHours(PhaseSpan(currentPhase));
+                phaseStartedAt = nextPhaseAt;
+                currentPhase = nextPhase;
+                nextPhaseAt += PhaseDuration(currentPhase);
+                Puts($"Entered {currentPhase} phase at server hour {phaseStartDate.TimeOfDay.TotalHours:F2}.");
             }
-            else
-            {
-                timeComponent.DayLengthInMinutes = config.TimeControl.NightLengthMinutes * (24f / nightSpan);
-            }
+
+            double hoursPerSecond = PhaseSpan(currentPhase) / PhaseDuration(currentPhase);
+            var targetDate = phaseStartDate.AddHours((now - phaseStartedAt) * hoursPerSecond);
+            double elapsedHours = (targetDate - gameDate).TotalHours;
+            if (elapsedHours > 0d)
+                timeComponent.AddHours((float)elapsedHours, false);
+
+            lastWrittenDate = TOD_Sky.Instance.Cycle.DateTime;
+            timeComponent.DayLengthInMinutes = (float)(24d / hoursPerSecond / 60d);
         }
 
-        private bool IsConfiguredNight(float hour)
+        private void StartCycleFrom(DateTime gameDate, double now)
         {
-            float start = config.TimeControl.NightStartsAtHour;
-            float end = config.TimeControl.DayStartsAtHour;
-            hour = NormalizeHour(hour);
+            var time = config.TimeControl;
+            double hour = gameDate.TimeOfDay.TotalHours;
+            double daySpan = PhaseSpan(CyclePhase.Day);
+            double hoursFromDawn = (hour - time.DayStartsAtHour + 24d) % 24d;
+            currentPhase = hoursFromDawn < daySpan ? CyclePhase.Day : CyclePhase.Night;
 
-            return start < end
-                ? hour >= start && hour < end
-                : hour >= start || hour < end;
-        }
-
-        private void InitializePhaseTracking()
-        {
-            if (!HasValidSky() || config.TimeControl.Mode != 3)
-                return;
-
-            currentPhase = IsConfiguredNight(TOD_Sky.Instance.Cycle.Hour) ? CyclePhase.Night : CyclePhase.Day;
-            phaseStartedUtc = DateTime.UtcNow;
+            double elapsedHours = currentPhase == CyclePhase.Day ? hoursFromDawn : hoursFromDawn - daySpan;
+            double duration = PhaseDuration(currentPhase);
+            phaseStartedAt = now - elapsedHours / PhaseSpan(currentPhase) * duration;
+            phaseStartDate = gameDate.AddHours(-elapsedHours);
+            nextPhaseAt = phaseStartedAt + duration;
             observedFirstPhaseBoundary = false;
         }
 
-        private void UpdatePhaseTracking(CyclePhase phase)
+        private double PhaseSpan(CyclePhase phase)
         {
-            if (phase == currentPhase)
-                return;
-
-            DateTime now = DateTime.UtcNow;
-            double elapsedSeconds = phaseStartedUtc == default(DateTime)
-                ? 0d
-                : (now - phaseStartedUtc).TotalSeconds;
-
-            if (observedFirstPhaseBoundary && currentPhase != CyclePhase.Unknown)
-            {
-                if (currentPhase == CyclePhase.Day)
-                    lastCompletedDaySeconds = elapsedSeconds;
-                else if (currentPhase == CyclePhase.Night)
-                    lastCompletedNightSeconds = elapsedSeconds;
-
-                Puts($"Completed {currentPhase} phase in {FormatDuration(elapsedSeconds)}.");
-            }
-            else
-            {
-                observedFirstPhaseBoundary = true;
-            }
-
-            currentPhase = phase;
-            phaseStartedUtc = now;
-            Puts($"Entered {currentPhase} phase at server hour {TOD_Sky.Instance.Cycle.Hour:F2}.");
+            var time = config.TimeControl;
+            double nightSpan = (time.DayStartsAtHour - (double)time.NightStartsAtHour + 24d) % 24d;
+            return phase == CyclePhase.Night ? nightSpan : 24d - nightSpan;
         }
 
-        private void CaptureOriginalTimeState()
+        private double PhaseDuration(CyclePhase phase) =>
+            (phase == CyclePhase.Day ? config.TimeControl.DayLengthMinutes : config.TimeControl.NightLengthMinutes) * 60d;
+
+        private void CaptureOriginalTimeState(TOD_Time timeComponent)
         {
-            if (originalTimeStateCaptured || !HasValidSky())
+            if (controlledTime == timeComponent)
                 return;
 
-            var timeComponent = TOD_Sky.Instance.Components.Time;
+            RestoreOriginalTimeState();
+            controlledTime = timeComponent;
             originalProgressTime = timeComponent.ProgressTime;
             originalUseTimeCurve = timeComponent.UseTimeCurve;
             originalDayLengthInMinutes = timeComponent.DayLengthInMinutes;
-            originalTimeStateCaptured = true;
+            currentPhase = CyclePhase.Unknown;
         }
 
         private void RestoreOriginalTimeState()
         {
-            if (!originalTimeStateCaptured || !HasValidSky())
+            if (controlledTime == null)
                 return;
 
-            var timeComponent = TOD_Sky.Instance.Components.Time;
-            timeComponent.ProgressTime = originalProgressTime;
-            timeComponent.UseTimeCurve = originalUseTimeCurve;
-            timeComponent.DayLengthInMinutes = originalDayLengthInMinutes;
+            controlledTime.DayLengthInMinutes = originalDayLengthInMinutes;
+            controlledTime.UseTimeCurve = originalUseTimeCurve;
+            controlledTime.ProgressTime = originalProgressTime;
         }
 
         private string FormatDuration(double totalSeconds)
@@ -546,9 +550,9 @@ namespace Oxide.Plugins
         {
             float serverHour = HasValidSky() ? TOD_Sky.Instance.Cycle.Hour : -1f;
             string phase = currentPhase.ToString();
-            string elapsed = phaseStartedUtc == default(DateTime)
+            string elapsed = currentPhase == CyclePhase.Unknown
                 ? "not available"
-                : FormatDuration((DateTime.UtcNow - phaseStartedUtc).TotalSeconds);
+                : FormatDuration(Time.realtimeSinceStartupAsDouble - phaseStartedAt);
 
             string effectiveCycle = HasValidSky()
                 ? TOD_Sky.Instance.Components.Time.DayLengthInMinutes.ToString("F2") + " minutes per 24 game hours"
@@ -559,7 +563,7 @@ namespace Oxide.Plugins
                 $"TimeMode: {GetTimeModeName(config.TimeControl.Mode)}\n" +
                 $"WeatherMode: {config.WeatherControl.Mode}\n" +
                 $"ServerHour: {serverHour:F2}\n" +
-                $"CurrentPhase: {phase} (elapsed since observed boundary/load: {elapsed})\n" +
+                $"CurrentPhase: {phase} (elapsed in phase: {elapsed})\n" +
                 $"VisibleNightWindow: {config.TimeControl.NightStartsAtHour:F2} to {config.TimeControl.DayStartsAtHour:F2}\n" +
                 $"ConfiguredDurations: Day {config.TimeControl.DayLengthMinutes}m, Night {config.TimeControl.NightLengthMinutes}m\n" +
                 $"LastCompletedDay: {FormatDuration(lastCompletedDaySeconds)}\n" +
@@ -570,25 +574,91 @@ namespace Oxide.Plugins
         private void StartWeatherVerifyTimer()
         {
             weatherVerifyTimer?.Destroy();
-            weatherVerifyTimer = timer.Every(WeatherVerifyIntervalSeconds, () =>
-            {
-                if (IsForcedWeather())
-                    ApplyConfiguredWeather(false);
-            });
+            weatherVerifyTimer = timer.Every(WeatherVerifyIntervalSeconds, EnsureConfiguredWeather);
         }
 
-        private void ApplyConfiguredWeather(bool forceVanillaReset)
+        private void EnsureConfiguredWeather()
         {
-            string mode = config.WeatherControl.Mode ?? "Clear";
+            var climate = SingletonComponent<Climate>.Instance;
+            if (climate == null || climate.WeatherOverrides == null || climate.WeatherPresets == null)
+                return;
 
-            if (string.Equals(mode, "Vanilla", StringComparison.OrdinalIgnoreCase))
+            var preset = Array.Find(climate.WeatherPresets, candidate =>
+                candidate != null && string.Equals(candidate.name, config.WeatherControl.Mode, StringComparison.OrdinalIgnoreCase))
+                ?? ConVar.Weather.GetWeatherPreset(config.WeatherControl.Mode);
+            if (preset == null)
             {
-                if (forceVanillaReset)
-                    ConsoleSystem.Run(ConsoleSystem.Option.Server, "weather.reset");
+                if (!warnedMissingWeatherPreset)
+                    PrintWarning($"Weather preset '{config.WeatherControl.Mode}' is unavailable. Existing weather will be left in place.");
+                warnedMissingWeatherPreset = true;
                 return;
             }
 
-            ConsoleSystem.Run(ConsoleSystem.Option.Server, $"weather.load {mode}");
+            if (controlledClimate != climate)
+            {
+                RestoreOriginalWeather();
+                controlledClimate = climate;
+                originalForcedWeather = climate.ForcedWeather;
+                originalWeatherOverrides = UnityEngine.Object.Instantiate(climate.WeatherOverrides);
+            }
+
+            if (WeatherMatches(climate, preset))
+                return;
+
+            climate.WeatherOverrides.Set(preset);
+            climate.WeatherOverrides.SetVolumeCloudsConfigs(preset);
+            climate.ForcedWeather = preset;
+            appliedForcedWeather = preset;
+            if (appliedWeatherOverrides != null)
+                UnityEngine.Object.Destroy(appliedWeatherOverrides);
+            appliedWeatherOverrides = UnityEngine.Object.Instantiate(climate.WeatherOverrides);
+            ServerMgr.SendReplicatedVars("weather.");
+        }
+
+        private bool WeatherMatches(Climate climate, WeatherPreset preset)
+        {
+            var expected = appliedWeatherOverrides;
+            var active = climate.WeatherOverrides;
+            if (expected == null || climate.ForcedWeather != preset)
+                return false;
+
+            // Rust's report covers the core weather values. Compare the additional fields that its preset loader sets.
+            return active.ToString() == expected.ToString() &&
+                active.VolumeCloudsAtmosphericHaze == expected.VolumeCloudsAtmosphericHaze &&
+                active.VolumeCloudsSunColorScale == expected.VolumeCloudsSunColorScale &&
+                active.VolumeCloudsMoonColorScale == expected.VolumeCloudsMoonColorScale &&
+                active.VolumeCloudsSkyOcclusion == expected.VolumeCloudsSkyOcclusion &&
+                active.AridFogMults.Equals(expected.AridFogMults) &&
+                active.TemperateFogMults.Equals(expected.TemperateFogMults) &&
+                active.TundraFogMults.Equals(expected.TundraFogMults) &&
+                active.ArcticFogMults.Equals(expected.ArcticFogMults) &&
+                active.OverrideCloudConfig == expected.OverrideCloudConfig &&
+                (active.VolumeCloudsConfigs ?? Array.Empty<VolumeCloudsConfig>())
+                    .SequenceEqual(expected.VolumeCloudsConfigs ?? Array.Empty<VolumeCloudsConfig>());
+        }
+
+        private void RestoreOriginalWeather()
+        {
+            if (originalWeatherOverrides == null)
+                return;
+
+            if (controlledClimate != null && controlledClimate.WeatherOverrides != null &&
+                WeatherMatches(controlledClimate, appliedForcedWeather))
+            {
+                var overrides = controlledClimate.WeatherOverrides;
+                overrides.Set(originalWeatherOverrides);
+                overrides.VolumeCloudsConfigs = originalWeatherOverrides.VolumeCloudsConfigs;
+                overrides.OverrideCloudConfig = originalWeatherOverrides.OverrideCloudConfig;
+                controlledClimate.ForcedWeather = originalForcedWeather;
+                ServerMgr.SendReplicatedVars("weather.");
+            }
+
+            UnityEngine.Object.Destroy(originalWeatherOverrides);
+            if (appliedWeatherOverrides != null)
+                UnityEngine.Object.Destroy(appliedWeatherOverrides);
+            originalWeatherOverrides = null;
+            appliedForcedWeather = null;
+            appliedWeatherOverrides = null;
         }
 
         private void RegisterConfiguredPermission()
