@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+- Restored personal time chat commands for native Rust admins using the client `admintime` command.
+- Verified `/night`, `/day`, and `/realtime` in-game on the ScavengersHaven TEST SERVER.
+
 ## 0.7.0
 - Added configurable player-visible night boundaries so the requested night duration includes dusk and dawn rather than only astronomical darkness
 - Changed cycle-rate correction from every 10 seconds to every second for substantially more accurate short nights

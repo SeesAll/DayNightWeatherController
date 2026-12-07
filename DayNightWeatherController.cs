@@ -1,11 +1,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Newtonsoft.Json;
 
 namespace Oxide.Plugins
 {
-    [Info("DayNightWeatherController", "SeesAll", "0.7.0")]
+    [Info("DayNightWeatherController", "SeesAll", "0.7.1")]
     [Description("Controls day/night cycles and weather with smart runtime strategies.")]
     public class DayNightWeatherController : RustPlugin
     {
@@ -620,6 +621,71 @@ namespace Oxide.Plugins
             return false;
         }
 
+        [ChatCommand("day")]
+        private void CmdDay(BasePlayer player, string command, string[] args)
+        {
+            if (CanSetPersonalTime(player))
+                SendPersonalTime(player, 12f);
+        }
+
+        [ChatCommand("night")]
+        private void CmdNight(BasePlayer player, string command, string[] args)
+        {
+            if (CanSetPersonalTime(player))
+                SendPersonalTime(player, 0f);
+        }
+
+        [ChatCommand("time")]
+        private void CmdTime(BasePlayer player, string command, string[] args)
+        {
+            if (!CanSetPersonalTime(player))
+                return;
+
+            float hour;
+            if (args == null || args.Length != 1 ||
+                !float.TryParse(args[0], NumberStyles.Float, CultureInfo.InvariantCulture, out hour) ||
+                float.IsNaN(hour) || hour < 0f || hour > 24f)
+            {
+                SendReply(player, "Usage: /time <0-24> (for example, /time 18.5).");
+                return;
+            }
+
+            SendPersonalTime(player, hour == 24f ? 0f : hour);
+        }
+
+        [ChatCommand("realtime")]
+        private void CmdRealtime(BasePlayer player, string command, string[] args)
+        {
+            if (CanSetPersonalTime(player))
+                SendPersonalTime(player, -1f);
+        }
+
+        [ChatCommand("resettime")]
+        private void CmdResetTime(BasePlayer player, string command, string[] args)
+        {
+            CmdRealtime(player, command, args);
+        }
+
+        private bool CanSetPersonalTime(BasePlayer player)
+        {
+            var connection = player?.net?.connection;
+            if (connection == null || !player.IsConnected)
+                return false;
+
+            if (connection.authLevel >= 1)
+                return true;
+
+            SendReply(player, "Personal time commands require Rust admin access.");
+            return false;
+        }
+
+        private void SendPersonalTime(BasePlayer player, float hour)
+        {
+            string hourArgument = hour.ToString(CultureInfo.InvariantCulture);
+            player.SendConsoleCommand("admintime", hourArgument);
+            SendReply(player, $"Requested personal time. If your view does not change, use F1: admintime {hourArgument}");
+        }
+
         [ChatCommand("envstatus")]
         private void CmdEnvStatus(BasePlayer player, string command, string[] args)
         {
@@ -642,3 +708,5 @@ namespace Oxide.Plugins
         }
     }
 }
+
+

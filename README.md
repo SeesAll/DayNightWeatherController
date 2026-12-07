@@ -13,16 +13,20 @@ A lightweight Rust uMod/Oxide plugin for reliable server-wide day/night scheduli
 - Automatic config migration and merge support
 - Safe restoration of vanilla time progression and weather on unload
 - Permission-protected `/envstatus` diagnostics
+- Personal time commands for native Rust admins
 
-## September 2026 compatibility change
+## Personal time for Rust admins
 
-Rust's September 2026 update prevents server plugins from invoking the client-only `admintime` command. As a result, version 0.6.0 removes the old `/day`, `/night`, `/time`, `/realtime`, and `/resettime` personal-visibility commands and the `LocalVisualOverride` strategy.
+Version 0.7.1 restores these chat commands for native Rust admins with auth level 1 or 2. Each command changes the invoking admin's view and leaves the shared server clock running.
 
-Configured DAY and NIGHT modes now use actual world control and therefore apply to the entire server. CUSTOM mode continues to control the shared cycle, while VANILLA mode leaves Rust's time progression untouched.
+| Chat command | Personal view |
+|---|---|
+| `/day` | Noon |
+| `/night` | Midnight |
+| `/time <0-24>` | The requested hour, with `24` treated as midnight |
+| `/realtime` or `/resettime` | The server's current time |
 
-### Private daylight for administrators
-
-Administrators can still change only their own view by entering these commands directly in the F1 console:
+Administrators can also use the F1 console:
 
 ```text
 admintime 12
